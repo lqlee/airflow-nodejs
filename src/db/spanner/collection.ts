@@ -12,7 +12,11 @@ import {
 import { buildQuery, buildOrderBy, idToKey, type SqlQuery } from './pushdown.js'
 import type { TableSchema } from './schema.js'
 
-export interface Backend { database: Database }
+export interface Backend {
+  database: Database
+  /** Collection name → its table layout (table and index names carry SPANNER_TABLE_PREFIX). */
+  schemas: Map<string, TableSchema>
+}
 type Runner = { run(q: object): Promise<unknown[]> }
 
 const BATCH = 1000
@@ -83,7 +87,7 @@ async function selectDocs(runner: Runner, schema: TableSchema, ns: string, filte
   const pushLimit = q.exact && sqlSort && opts.limit !== undefined && opts.limit > 0
 
   const hint = chooseIndex(schema, filter)
-  let sql = `SELECT id, doc FROM ${schema.collection}${hint ? `@{FORCE_INDEX=${hint}}` : ''} WHERE ${q.where}`
+  let sql = `SELECT id, doc FROM ${schema.table}${hint ? `@{FORCE_INDEX=${hint}}` : ''} WHERE ${q.where}`
   if (sqlSort && orderBy) sql += ` ORDER BY ${orderBy}${/(^|, )id (ASC|DESC)/.test(orderBy) ? '' : ', id'}`
   if (pushLimit) sql += ` LIMIT ${Math.floor(opts.limit!) + Math.max(0, Math.floor(opts.skip ?? 0))}`
 
@@ -169,7 +173,7 @@ export class SpannerCollection<T extends Doc = Doc> {
   async countDocuments(filter: Filter = {}): Promise<number> {
     const q = buildQuery(this.schema, this.ns, filter)
     if (q.exact) {
-      const [rows] = (await this.db.run({ sql: `SELECT COUNT(*) AS c FROM ${this.schema.collection} WHERE ${q.where}`, params: q.params, types: q.types, json: true, jsonOptions: { wrapNumbers: false } })) as unknown as [Array<{ c: number | string }>]
+      const [rows] = (await this.db.run({ sql: `SELECT COUNT(*) AS c FROM ${this.schema.table} WHERE ${q.where}`, params: q.params, types: q.types, json: true, jsonOptions: { wrapNumbers: false } })) as unknown as [Array<{ c: number | string }>]
       return Number(rows[0]?.c ?? 0)
     }
     return (await selectDocs(this.db as unknown as Runner, this.schema, this.ns, filter)).length
@@ -184,7 +188,7 @@ export class SpannerCollection<T extends Doc = Doc> {
     let pending = docs
     for (let attempt = 0; pending.length > 0; attempt++) {
       try {
-        await this.txn(async tx => { tx.insert(this.schema.collection, pending.map(d => toRow(this.schema, this.ns, d))) })
+        await this.txn(async tx => { tx.insert(this.schema.table, pending.map(d => toRow(this.schema, this.ns, d))) })
         return
       } catch (e) {
         const dup = (e as { code?: number }).code === 11000 && isPrimaryKeyViolation((e as { cause?: unknown }).cause)
@@ -192,7 +196,7 @@ export class SpannerCollection<T extends Doc = Doc> {
       }
       const ids = pending.map(d => idToKey(d._id))
       const [rows] = (await this.db.run({
-        sql: `SELECT id FROM ${this.schema.collection} WHERE ns = @ns AND id IN UNNEST(@ids)`,
+        sql: `SELECT id FROM ${this.schema.table} WHERE ns = @ns AND id IN UNNEST(@ids)`,
         params: { ns: this.ns, ids },
         types: { ns: 'string', ids: { type: 'array', child: 'string' } },
         json: true,
@@ -205,7 +209,7 @@ export class SpannerCollection<T extends Doc = Doc> {
   async insertOne(doc: Doc): Promise<{ acknowledged: true; insertedId: unknown }> {
     const copy = cloneDoc(doc)
     if ('_id' in copy) {
-      await this.txn(async tx => { tx.insert(this.schema.collection, [toRow(this.schema, this.ns, copy)]) })
+      await this.txn(async tx => { tx.insert(this.schema.table, [toRow(this.schema, this.ns, copy)]) })
       return { acknowledged: true, insertedId: copy._id }
     }
     const withId: Doc = { _id: new ObjectId(), ...copy }
@@ -219,7 +223,7 @@ export class SpannerCollection<T extends Doc = Doc> {
     for (let i = 0; i < prepared.length; i += BATCH) {
       const chunk = prepared.slice(i, i + BATCH)
       if (generated.slice(i, i + BATCH).every(Boolean)) await this.insertGenerated(chunk)
-      else await this.txn(async tx => { tx.insert(this.schema.collection, chunk.map(d => toRow(this.schema, this.ns, d))) })
+      else await this.txn(async tx => { tx.insert(this.schema.table, chunk.map(d => toRow(this.schema, this.ns, d))) })
     }
     return { acknowledged: true, insertedCount: prepared.length, insertedIds: Object.fromEntries(prepared.map((d, i) => [i, d._id])) }
   }
@@ -232,7 +236,7 @@ export class SpannerCollection<T extends Doc = Doc> {
       const after = cloneDoc(before)
       applyUpdate(after, update)
       if (encodeDoc(after) !== encodeDoc(before)) {
-        tx.replace(this.schema.collection, [toRow(this.schema, this.ns, after)])
+        tx.replace(this.schema.table, [toRow(this.schema, this.ns, after)])
         changes.push({ before, after })
       }
     }
@@ -241,7 +245,7 @@ export class SpannerCollection<T extends Doc = Doc> {
       applyUpdate(seed, update, { isInsert: true })
       const { _id, ...rest } = seed
       const doc: Doc = { _id: _id ?? new ObjectId(), ...rest }
-      tx.insert(this.schema.collection, [toRow(this.schema, this.ns, doc)])
+      tx.insert(this.schema.table, [toRow(this.schema, this.ns, doc)])
       return { matched: 0, changes, upserted: doc }
     }
     return { matched: targets.length, changes, upserted: null as Doc | null }
@@ -277,7 +281,7 @@ export class SpannerCollection<T extends Doc = Doc> {
     const deleted = await this.txn(async tx => {
       const [doc] = await selectDocs(tx as Runner, this.schema, this.ns, filter, { limit: 1 })
       if (!doc) return 0
-      tx.deleteRows(this.schema.collection, [[this.ns, idToKey(doc._id)]])
+      tx.deleteRows(this.schema.table, [[this.ns, idToKey(doc._id)]])
       return 1
     })
     return { acknowledged: true, deletedCount: deleted }
@@ -287,11 +291,11 @@ export class SpannerCollection<T extends Doc = Doc> {
     const q = buildQuery(this.schema, this.ns, filter)
     const deleted = await this.txn(async tx => {
       if (q.exact) {
-        const [count] = await tx.runUpdate({ sql: `DELETE FROM ${this.schema.collection} WHERE ${q.where}`, params: q.params, types: q.types })
+        const [count] = await tx.runUpdate({ sql: `DELETE FROM ${this.schema.table} WHERE ${q.where}`, params: q.params, types: q.types })
         return Number(count)
       }
       const docs = await selectDocs(tx as Runner, this.schema, this.ns, filter)
-      for (let i = 0; i < docs.length; i += BATCH) tx.deleteRows(this.schema.collection, docs.slice(i, i + BATCH).map(d => [this.ns, idToKey(d._id)]))
+      for (let i = 0; i < docs.length; i += BATCH) tx.deleteRows(this.schema.table, docs.slice(i, i + BATCH).map(d => [this.ns, idToKey(d._id)]))
       return docs.length
     })
     return { acknowledged: true, deletedCount: deleted }

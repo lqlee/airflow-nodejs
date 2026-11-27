@@ -1,5 +1,5 @@
 // Prints the GoogleSQL DDL for the Spanner backend (for a DBA / Terraform / gcloud):
-//   npm run spanner:ddl > schema.sql
-import { buildDdl } from './schema.js'
+//   npm run spanner:ddl > schema.sql      (SPANNER_TABLE_PREFIX=airflow_ npm run spanner:ddl for prefixed names)
+import { buildDdl, prefixedSchemas, readTablePrefix } from './schema.js'
 
-console.log(buildDdl().map(s => `${s};`).join('\n\n'))
+console.log(buildDdl(prefixedSchemas(readTablePrefix())).map(s => `${s};`).join('\n\n'))

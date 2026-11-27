@@ -510,6 +510,10 @@ the task is then retried elsewhere while the old pod finishes.
 | `KUBERNETES_NAMESPACE` | `default` | Kubernetes namespace for executor pods |
 | `KUBERNETES_IMAGE` | `airflow-nodejs:local` | Container image used by K8s executor pods |
 | `DB_BACKEND` | `mongo` | `mongo` or `spanner` (Cloud Spanner, GoogleSQL) |
+| `SPANNER_PROJECT_ID` / `SPANNER_INSTANCE_ID` / `SPANNER_DATABASE_ID` | _(unset)_ | Spanner database (`DB_BACKEND=spanner`); credentials from `GOOGLE_APPLICATION_CREDENTIALS` / ADC |
+| `SPANNER_API_ENDPOINT` | _(public endpoint)_ | Host of a private or regional Spanner endpoint, e.g. `spanner-nonprod.p.googleapis.com` |
+| `SPANNER_TABLE_PREFIX` | _(none)_ | Prefix for every table and index (`airflow_dag_runs`, …), to share a database with another application |
+| `SPANNER_AUTO_DDL` | `true` on the emulator, else `false` | Create missing tables / indexes / columns at startup (needs `spanner.databases.updateDdl`) |
 | `HEARTBEAT_INTERVAL_MS` | `10000` | How often each process heartbeats and the leader renews its lease |
 | `ZOMBIE_THRESHOLD_MS` | `60000` | Heartbeat age after which a task's owner counts as dead (min 3× interval) |
 | `SCHEDULER_LEASE_TTL_MS` | `30000` | Leader lease lifetime — failover time after a leader crash (min 2× interval) |
@@ -561,7 +565,7 @@ npm run rotate-keys [-- --dry-run]
                      # re-encrypt stored secrets with the first key in ENCRYPTION_KEYS
 npm test             # run the test suite (requires MongoDB at localhost:27017)
 npm run test:spanner # run the same suite against the Spanner emulator (localhost:9010)
-npm run spanner:ddl  # print the Spanner DDL (for DBA-managed schemas)
+npm run spanner:ddl  # print the Spanner DDL (for DBA-managed schemas; honours SPANNER_TABLE_PREFIX)
 npm run db:cleanup -- --days 30 [--dry-run] [--batch-size 100]
                      # purge finished runs older than N days (needs npm run build first)
 npm run anode -- <group> <command>   # the CLI from source (see below)

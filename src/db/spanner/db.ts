@@ -1,6 +1,6 @@
 /** Mongo-style Db / client facade over Spanner. */
 import { Spanner, type Database } from '@google-cloud/spanner'
-import { SCHEMAS, SCHEMA_BY_COLLECTION, buildDdl, buildAddColumnDdl } from './schema.js'
+import { buildDdl, buildAddColumnDdl, type TableSchema } from './schema.js'
 import { SpannerCollection, type Backend } from './collection.js'
 import type { Doc } from './eval.js'
 
@@ -8,15 +8,15 @@ export class SpannerDb {
   constructor(private readonly backend: Backend, readonly databaseName: string) {}
 
   collection<T extends Doc = Doc>(name: string): SpannerCollection<T> {
-    const schema = SCHEMA_BY_COLLECTION.get(name)
+    const schema = this.backend.schemas.get(name)
     if (!schema) throw new Error(`Unknown collection '${name}' — add it to src/db/spanner/schema.ts`)
     return new SpannerCollection<T>(this.backend, this.databaseName, schema)
   }
 
   /** Deletes every row of this logical database (namespace). Partitioned DML — safe for large tables. */
   async dropDatabase(): Promise<boolean> {
-    for (const s of SCHEMAS) {
-      await this.backend.database.runPartitionedUpdate({ sql: `DELETE FROM ${s.collection} WHERE ns = @ns`, params: { ns: this.databaseName }, types: { ns: 'string' } })
+    for (const s of this.backend.schemas.values()) {
+      await this.backend.database.runPartitionedUpdate({ sql: `DELETE FROM ${s.table} WHERE ns = @ns`, params: { ns: this.databaseName }, types: { ns: 'string' } })
     }
     return true
   }
@@ -25,8 +25,8 @@ export class SpannerDb {
     return {
       toArray: async () => {
         const out: Array<{ name: string }> = []
-        for (const s of SCHEMAS) {
-          const [rows] = await this.backend.database.run({ sql: `SELECT 1 AS x FROM ${s.collection} WHERE ns = @ns LIMIT 1`, params: { ns: this.databaseName }, types: { ns: 'string' }, json: true }) as unknown as [unknown[]]
+        for (const s of this.backend.schemas.values()) {
+          const [rows] = await this.backend.database.run({ sql: `SELECT 1 AS x FROM ${s.table} WHERE ns = @ns LIMIT 1`, params: { ns: this.databaseName }, types: { ns: 'string' }, json: true }) as unknown as [unknown[]]
           if (rows.length > 0) out.push({ name: s.collection })
         }
         return out
@@ -45,6 +45,8 @@ export interface SpannerConnectionConfig {
   projectId: string
   instanceId: string
   databaseId: string
+  /** SPANNER_API_ENDPOINT: host of a private / regional endpoint (e.g. spanner-nonprod.p.googleapis.com). */
+  apiEndpoint: string | null
 }
 
 export function readSpannerConfig(env: NodeJS.ProcessEnv): SpannerConnectionConfig {
@@ -53,7 +55,10 @@ export function readSpannerConfig(env: NodeJS.ProcessEnv): SpannerConnectionConf
   const databaseId = env.SPANNER_DATABASE_ID ?? (env.SPANNER_EMULATOR_HOST ? 'airflow' : '')
   const missing = [['SPANNER_PROJECT_ID', projectId], ['SPANNER_INSTANCE_ID', instanceId], ['SPANNER_DATABASE_ID', databaseId]].filter(([, v]) => !v).map(([k]) => k)
   if (missing.length > 0) throw new Error(`Spanner backend needs ${missing.join(', ')}`)
-  return { projectId, instanceId, databaseId }
+  // Accept a bare host or a URL (https://host/) — the client wants the host only
+  const apiEndpoint = env.SPANNER_API_ENDPOINT?.trim().replace(/^https?:\/\//, '').replace(/\/+$/, '') || null
+  if (apiEndpoint && !/^[A-Za-z0-9.-]+$/.test(apiEndpoint)) throw new Error(`SPANNER_API_ENDPOINT must be a host name, got '${env.SPANNER_API_ENDPOINT}'`)
+  return { projectId, instanceId, databaseId, apiEndpoint }
 }
 
 const isCode = (e: unknown, ...codes: number[]) => codes.includes((e as { code?: number })?.code ?? -1)
@@ -63,7 +68,7 @@ const isCode = (e: unknown, ...codes: number[]) => codes.includes((e as { code?:
  * Production DDL is usually applied by a DBA: set SPANNER_AUTO_DDL=false and run
  * `npm run spanner:ddl` to get the statements.
  */
-export async function ensureSchema(spanner: Spanner, cfg: SpannerConnectionConfig, database: Database): Promise<void> {
+export async function ensureSchema(spanner: Spanner, cfg: SpannerConnectionConfig, database: Database, schemas: TableSchema[]): Promise<void> {
   const instance = spanner.instance(cfg.instanceId)
   if (process.env.SPANNER_EMULATOR_HOST) {
     const [exists] = await instance.exists()
@@ -87,9 +92,9 @@ export async function ensureSchema(spanner: Spanner, cfg: SpannerConnectionConfi
     const haveTables = new Set(tableRows.map(r => r.table_name))
     const haveIndexes = new Set(indexRows.map(r => r.index_name))
     // Promoted columns added since the table was created — before the indexes that may use them
-    const addColumns = buildAddColumnDdl(haveTables, new Set(columnRows.map(r => `${r.table_name}.${r.column_name}`)))
+    const addColumns = buildAddColumnDdl(haveTables, new Set(columnRows.map(r => `${r.table_name}.${r.column_name}`)), schemas)
 
-    const missing = buildDdl().filter(stmt => {
+    const missing = buildDdl(schemas).filter(stmt => {
       if (skipped.has(stmt)) return false
       const t = /^CREATE TABLE (\w+)/.exec(stmt)
       if (t) return !haveTables.has(t[1])

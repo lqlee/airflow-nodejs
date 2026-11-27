@@ -1,5 +1,6 @@
 import { Spanner, type Database } from '@google-cloud/spanner'
 import { SpannerDb, readSpannerConfig, ensureSchema } from './db.js'
+import { prefixedSchemas, readTablePrefix } from './schema.js'
 import type { Backend } from './collection.js'
 
 export interface SpannerConnectOptions {
@@ -19,12 +20,13 @@ export class SpannerClient {
     const cfg = readSpannerConfig(process.env)
     // GOOGLE_APPLICATION_CREDENTIALS (service-account JSON file) is picked up by the client library;
     // SPANNER_EMULATOR_HOST switches it to the emulator with no credentials.
-    this.spanner = new Spanner({ projectId: cfg.projectId })
+    this.spanner = new Spanner({ projectId: cfg.projectId, ...(cfg.apiEndpoint ? { apiEndpoint: cfg.apiEndpoint } : {}) })
     const database: Database = this.spanner.instance(cfg.instanceId).database(cfg.databaseId, opts.pool ?? { min: 2, max: 50 })
-    this.backend = { database }
+    const schemas = prefixedSchemas(readTablePrefix())
+    this.backend = { database, schemas: new Map(schemas.map(s => [s.collection, s])) }
 
     const autoDdl = opts.schema ?? (process.env.SPANNER_AUTO_DDL ? process.env.SPANNER_AUTO_DDL === 'true' : Boolean(process.env.SPANNER_EMULATOR_HOST))
-    if (autoDdl) await ensureSchema(this.spanner, cfg, database)
+    if (autoDdl) await ensureSchema(this.spanner, cfg, database, schemas)
     return this
   }
 

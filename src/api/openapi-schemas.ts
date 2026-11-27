@@ -93,8 +93,8 @@ export const OPERATION_DOCS: Record<string, OperationDoc> = {
     body: obj({ include_downstream: bool, include_upstream: bool, only_failed: bool, dry_run: bool }),
   },
   'POST /dag-runs/:runId/clear': {
-    summary: 'Clear every finished instance of the run (re-run it), or only the failed ones',
-    body: obj({ only_failed: bool, dry_run: bool }),
+    summary: 'Clear every finished instance of the run (re-run it), or only the failed ones; optionally on the latest Dag version',
+    body: obj({ only_failed: bool, run_on_latest_version: bool, dry_run: bool }),
   },
   'PATCH /dag-runs/:runId/tasks/:taskId': {
     summary: 'Mark task instances success / failed / skipped (a running instance keeps running; its result is dropped)',
@@ -153,6 +153,7 @@ export const OPERATION_DOCS: Record<string, OperationDoc> = {
   'GET /dataset-aliases': { query: { alias: str() } },
   'GET /lineage': { summary: 'Dataset lineage graph', query: { dag_id: str('Only what is upstream or downstream of this Dag'), days: int('Days of runtime dataset events to include (default 30)') } },
   'GET /event-logs/types': { summary: 'Event types recorded in the event log' },
+  'GET /dag-bundles': { summary: 'Dag bundle in use (local folder, Git or Cloud Storage) and its current version' },
   'GET /dag-warnings': { query: { warning_type: str() } },
   'GET /event-logs': { query: { dag_id: str(), dag_run_id: str(), task_id: str(), event_type: { type: 'string', enum: [...EVENT_TYPES] }, ...page } },
 }

@@ -22,6 +22,7 @@ import { recordTaskDatasetEvents, type EmittedDataset } from '../datasets/index.
 import { appendLog, parseLevelFromLine, type LogLevel } from '../logs/index.js'
 import { getRunContextFields } from '../scheduler/run-conf.js'
 import { getDag } from '../dag/registry.js'
+import { getDagForRun } from '../dag/pinning.js'
 import { userCodeRef } from '../dag/serialize.js'
 import { registerSecret } from '../secrets/masker.js'
 import type { TaskScope } from './token.js'
@@ -110,10 +111,12 @@ export async function handleExecutionOp(db: Db, scope: TaskScope, op: ExecutionO
       return null
     }
     case 'task.source': {
-      const task = getDag(scope.dagId)?.tasks[scope.taskId]
+      // The run's Dag version — a pod of a pinned run gets the code its run was created with
+      const dag = await getDagForRun(db, scope.runId) ?? getDag(scope.dagId)
+      const task = dag?.tasks[scope.taskId]
       if (!task?.run) throw new ExecutionApiError(404, `task '${scope.dagId}.${scope.taskId}' has no run function`)
       const fileloc = userCodeRef(task.run)?.fileloc
-      return { file: fileloc ? basename(fileloc) : null, version: getDag(scope.dagId)?.version ?? null, run: String(task.run) }
+      return { file: fileloc ? basename(fileloc) : null, version: dag?.version ?? null, run: String(task.run) }
     }
     default:
       throw new ExecutionApiError(404, `unknown operation '${String(op)}'`)

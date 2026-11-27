@@ -30,7 +30,11 @@ async function main(): Promise<void> {
   console.log(`[main] instance ${INSTANCE_ID}`)
   // Parse Dag files in a child process into serialized_dags, then load those — this process never
   // imports user code (DAG_PROCESSOR=external: a separate dag-processor process does the parsing)
-  if (isProcessorEmbedded()) await maybeRunDagProcessor(db, { force: true })
+  // A bundle that cannot be fetched (and has no local copy) must not stop the server: the Dags already in
+  // the database keep running, and the scheduler retries on its next tick
+  if (isProcessorEmbedded()) {
+    await maybeRunDagProcessor(db, { force: true }).catch(err => console.error(`[dag-processor] first parse failed: ${(err as Error).message}`))
+  }
   await syncDagsFromDb(db)
 
   startScheduler(db)

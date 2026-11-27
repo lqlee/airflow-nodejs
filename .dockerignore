@@ -36,3 +36,6 @@ dags/
 
 # TypeScript source (only compiled dist/ is needed)
 tsconfig*.json
+
+# Dag bundle checkouts (DAG_BUNDLE=git|gcs)
+.dag-bundles/

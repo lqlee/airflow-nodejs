@@ -3,8 +3,13 @@
  * serialized Dags, import errors and warnings in the database. The scheduler and API read those
  * (dag/sync.ts) and never import user code.
  *
- *   serialized_dags   one row per Dag: { _id: dag_id, dag_id, version, fileloc, data, data_hash, task_ids, updated_at }
- *   dag_processor     one state row:   { _id: 'state', import_errors, warnings, providers, parsed_at, duration_ms, files }
+ *   serialized_dags   one row per Dag: { _id: dag_id, dag_id, version, fileloc, data, data_hash, task_ids,
+ *                     bundle_name, bundle_version, updated_at }
+ *   dag_processor     one state row:   { _id: 'state', import_errors, warnings, providers, bundle, parsed_at,
+ *                     duration_ms, files }
+ *
+ * The files come from the configured Dag bundle (./bundles): the local Dag folder, a Git repository or
+ * a Cloud Storage prefix.
  *
  * A file that fails to import keeps its last good Dags (as in Airflow) and shows an import error; a Dag
  * disappears only when its file is gone or no longer defines it. A Dag id defined by two files keeps
@@ -21,7 +26,8 @@ import { createHash } from 'node:crypto'
 import { readdir, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Db } from 'mongodb'
-import { getDagsDir, listDagFiles } from './loader.js'
+import { listDagFiles } from './loader.js'
+import { getBundleManager, type BundleStatus } from './bundles/index.js'
 import { recordDagVersion } from './version.js'
 import { ensureImages } from './images.js'
 import type { ImportError } from './import-errors.js'
@@ -38,6 +44,9 @@ export interface SerializedDagDoc {
   data: string
   data_hash: string
   task_ids: string[]
+  /** Bundle the Dag was parsed from, and its version (null for the local, unversioned bundle). */
+  bundle_name?: string | null
+  bundle_version?: string | null
   updated_at: Date
 }
 
@@ -46,6 +55,7 @@ export interface ProcessorStateDoc {
   import_errors: ImportError[]
   warnings: DagWarning[]
   providers: ProviderRecord[]
+  bundle?: BundleStatus
   parsed_at: Date
   duration_ms: number
   files: number
@@ -135,10 +145,25 @@ const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
 /** Dags whose images / versions were already handled by this process (they only need it once). */
 const handled = new Set<string>()
 
+export interface ProcessorOptions {
+  /** Folder to parse; default: the configured bundle's checkout. */
+  dagsDir?: string
+  /** Bundle the folder belongs to (stamped on the Dags), and its status for GET /dag-bundles. */
+  bundle?: { name: string; version: string | null }
+  bundleStatus?: BundleStatus
+}
+
 /** Parse every Dag file and bring the database in line. */
-export async function runDagProcessor(db: Db, opts: { dagsDir?: string } = {}): Promise<ProcessorResult> {
+export async function runDagProcessor(db: Db, opts: ProcessorOptions = {}): Promise<ProcessorResult> {
   const startedAt = performance.now()
-  const dagsDir = opts.dagsDir ?? getDagsDir()
+  if (!opts.dagsDir) {
+    const manager = getBundleManager()
+    const checkout = await manager.checkout()
+    return runDagProcessor(db, { dagsDir: checkout.dir, bundle: checkout, bundleStatus: manager.status() })
+  }
+  const dagsDir = opts.dagsDir
+  const bundleName = opts.bundle?.name ?? null
+  const bundleVersion = opts.bundle?.version ?? null
   const files = await listDagFiles(dagsDir)
   if (files === null) console.warn(`[dag-processor] Dag folder not found at ${dagsDir}`)
   const fileList = files ?? []
@@ -175,18 +200,22 @@ export async function runDagProcessor(db: Db, opts: { dagsDir?: string } = {}): 
 
   const changed: string[] = []
   for (const [dagId, { fileloc, dag }] of parsed) {
-    const dataHash = sha256(`${fileloc}\n${dag.data}`)
+    // A new bundle version re-stamps every Dag, so runs record the version they were created from
+    const dataHash = sha256(`${fileloc}\n${bundleName}@${bundleVersion}\n${dag.data}`)
     if (existingById.get(dagId)?.data_hash !== dataHash) {
       await coll.updateOne({ _id: dagId }, { $set: {
         dag_id: dagId, version: dag.version, fileloc, data: dag.data, data_hash: dataHash,
-        task_ids: dag.task_ids, updated_at: now,
+        task_ids: dag.task_ids, bundle_name: bundleName, bundle_version: bundleVersion, updated_at: now,
       } }, { upsert: true })
       changed.push(dagId)
     }
-    const key = `${dagId}@${dag.version}`
+    const key = `${dagId}@${dag.version}@${bundleVersion}`
     if (!handled.has(key)) {
       handled.add(key)
-      await recordDagVersion(db, dagId, dag.version, dag.source, dag.task_ids)
+      // The serialized form is kept per version: runs pinned to it execute exactly this (../pinning.ts)
+      await recordDagVersion(db, dagId, dag.version, dag.source, dag.task_ids, {
+        data: dag.data, fileloc, bundle_name: bundleName, bundle_version: bundleVersion,
+      })
       if (dag.required_images.length) void ensureImages(dagId, dag.required_images)
     }
   }
@@ -198,6 +227,7 @@ export async function runDagProcessor(db: Db, opts: { dagsDir?: string } = {}): 
 
   await db.collection<ProcessorStateDoc>(PROCESSOR_STATE).updateOne({ _id: 'state' }, { $set: {
     import_errors: errors, warnings, providers, parsed_at: now,
+    ...(opts.bundleStatus ? { bundle: opts.bundleStatus } : {}),
     duration_ms: Math.round(performance.now() - startedAt), files: fileList.length,
   } }, { upsert: true })
 
@@ -239,11 +269,16 @@ let inFlight: Promise<ProcessorResult | null> | null = null
 export function maybeRunDagProcessor(db: Db, opts: { force?: boolean; dagsDir?: string } = {}): Promise<ProcessorResult | null> {
   if (inFlight) return inFlight
   inFlight = (async () => {
-    const dagsDir = opts.dagsDir ?? getDagsDir()
-    const fingerprint = await dagsFingerprint(dagsDir)
+    // A remote bundle is checked for a new version at most every DAG_BUNDLE_REFRESH_INTERVAL_MS
+    const manager = opts.dagsDir ? null : getBundleManager()
+    const checkout = manager ? await manager.checkout({ force: opts.force }) : null
+    const dagsDir = opts.dagsDir ?? checkout!.dir
+    const fingerprint = `${checkout?.version ?? ''}:${await dagsFingerprint(dagsDir)}`
     const due = Date.now() - lastRunAt >= reparseIntervalMs()
     if (!opts.force && !due && fingerprint === lastFingerprint) return null
-    const result = await runDagProcessor(db, { dagsDir })
+    const result = await runDagProcessor(db, checkout
+      ? { dagsDir, bundle: checkout, bundleStatus: manager!.status() }
+      : { dagsDir })
     lastFingerprint = fingerprint
     lastRunAt = Date.now()
     return result

@@ -24,3 +24,6 @@ dist/
 .docker-debs-python/
 .docker-debs-java/
 .docker-debs-java25/
+
+# Dag bundle checkouts (DAG_BUNDLE=git|gcs)
+.dag-bundles/

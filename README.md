@@ -19,7 +19,7 @@ A production-grade reimplementation of Apache Airflow's core concepts in **Node.
 | **Operations** | Graceful shutdown with worker drain, config API, providers API, plugins API, `anode` command-line client (`dags list/trigger/pause`, `tasks test`) |
 | **Auth** | Multi-user RBAC (viewer / editor / admin roles), OIDC SSO for the UI (authorization code + PKCE) and OIDC bearer tokens for the API, scrypt-hashed DB-backed API keys, env-key fallback |
 | **Security** | Dag files parsed in a separate process into serialized Dags — the scheduler and API never import user code; callbacks and timetables run in a sandbox process; task workers hold no database credentials (execution API with task-scoped tokens); encryption key rotation; secret masking in task logs; Vault / Akeyless secrets backends; HttpOnly session cookie + CSRF token; strict Content-Security-Policy with React served locally |
-| **Versioning** | Dag version history (sha256 hash), source code snapshots, backfill_id linkage on runs |
+| **Versioning** | Dag version history (sha256 hash), source code snapshots, backfill_id linkage on runs; remote Dag bundles (Git, Cloud Storage) — a run keeps executing the Dag version it was created with |
 | **Docker** | 56 MB image, multi-stage build, Bun runtime, Walmart Artifactory registry |
 
 ---
@@ -240,6 +240,7 @@ GET  /dags/:dagId/stats                        run statistics + duration histogr
 GET  /dags/:dagId/versions                     version history (dag source hash)
 GET  /dags/:dagId/source?version=              source code snapshot
 POST /dags/:dagId/backfill                     create runs for a date range
+GET  /dag-bundles                              where Dags are read from + the bundle version in use
 ```
 
 ### Dag Runs & Tasks
@@ -254,7 +255,8 @@ GET  /dag-runs/:runId/tasks/:taskId/tries      retry history
 GET  /dag-runs/:runId/tasks/:taskId/logs       log lines (?level=debug|info|warn|error &stream=stdout|stderr)
 POST /dag-runs/:runId/tasks/:taskId/clear      reset finished instance(s) to queued + re-run
                                                body: include_downstream, include_upstream, only_failed, dry_run
-POST /dag-runs/:runId/clear                    re-run the whole run (body: only_failed, dry_run)
+POST /dag-runs/:runId/clear                    re-run the whole run (body: only_failed, dry_run,
+                                               run_on_latest_version — 409 if the tasks changed)
 PATCH /dag-runs/:runId/tasks/:taskId           mark success | failed | skipped
                                                body: state, map_index, include_downstream, include_upstream, dry_run
 PATCH /dag-runs/:runId                         mark the run success | failed (body: state, dry_run)
@@ -349,6 +351,8 @@ Liveness loop (HEARTBEAT_INTERVAL_MS)
   └── Leader lease       scheduler_leases — one replica leads at a time
 
 Dag processor (leader, or `npm run dag-processor`)
+  ├── Dag bundle         local folder, or a Git / Cloud Storage checkout refreshed every
+  │                      DAG_BUNDLE_REFRESH_INTERVAL_MS (last good copy kept on failure)
   └── on file change     parse child process imports every Dag file → serialized_dags,
                          import errors + warnings → dag_processor (per-file timeout)
 
@@ -387,7 +391,7 @@ MongoDB collections:
   variables            key/value config (secrets encrypted)
   pools                resource pool slot limits
   backfills            backfill lifecycle entity
-  dag_versions         source hash history
+  dag_versions         source hash history + each version's serialized Dag (run pinning)
   event_logs           audit trail
   sla_alerts           breach records
   deadlines            per-run deadline alerts (pending / missed)
@@ -528,6 +532,15 @@ the task is then retried elsewhere while the old pod finishes.
 | `DAG_PARSE_TIMEOUT_MS` | `30000` | Per-file import timeout in the parse child |
 | `DAG_REPARSE_INTERVAL_MS` | `300000` | Re-parse even without file changes this often |
 | `DAG_PROCESSOR_POLL_MS` | `5000` | External processor: how often it checks the Dag folder |
+| `DAG_BUNDLE` | `local` | Where Dag files come from: `local` (`DAG_DIR`), `git` or `gcs` (see *Remote Dag bundles*) |
+| `DAG_BUNDLE_NAME` | _(kind)_ | Bundle name shown on Dags and runs (`dags-folder` for local) |
+| `DAG_BUNDLE_CACHE_DIR` | `./.dag-bundles` | Where remote bundles are checked out (keep it on a volume to survive restarts during an outage) |
+| `DAG_BUNDLE_REFRESH_INTERVAL_MS` | `60000` | How often a remote bundle is checked for a new version |
+| `DAG_BUNDLE_GIT_URL` / `DAG_BUNDLE_GIT_REF` | _(unset)_ / `main` | HTTPS repository URL and the branch or tag to follow |
+| `DAG_BUNDLE_GIT_VERSION` | _(unset)_ | Pin the bundle to this commit (full 40-char sha) |
+| `DAG_BUNDLE_GIT_SUBDIR` | _(root)_ | Folder of the repository holding the Dag files |
+| `DAG_BUNDLE_GIT_TOKEN` / `DAG_BUNDLE_GIT_USERNAME` | _(unset)_ / `x-access-token` | HTTPS credentials (PAT or app token); the token is masked in logs |
+| `DAG_BUNDLE_GCS_URI` | _(unset)_ | `gs://bucket/prefix/` holding the Dag files (Application Default Credentials) |
 | `SANDBOX_CALL_TIMEOUT_MS` | `30000` | Limit per callback / timetable / trigger call in the sandbox |
 | `EXECUTION_API_URL` | _(unset)_ | This deployment as reached from Kubernetes task pods (required for the Kubernetes executor) |
 | `EXECUTION_API_SECRET` | _(derived)_ | Task-token signing secret; default: derived from `ENCRYPTION_KEYS` (same on every replica) |
@@ -1083,6 +1096,39 @@ tsc --module NodeNext --outDir compiled-dags dags/*.ts
 
 docker run ... -v $(pwd)/compiled-dags:/app/dags airflow-nodejs:local
 ```
+
+### Remote Dag bundles
+
+Instead of a mounted folder, the Dag processor can read Dag files from a Git repository or a Cloud Storage
+prefix — as Airflow 3's Dag bundles. Only the Dag processor fetches them; the scheduler and API keep
+reading serialized Dags from the database.
+
+```bash
+# Git (pure-JavaScript client — the image needs no git binary)
+DAG_BUNDLE=git
+DAG_BUNDLE_GIT_URL=https://gecgithub01.walmart.com/my-org/my-dags.git
+DAG_BUNDLE_GIT_REF=main                 # branch or tag to follow
+DAG_BUNDLE_GIT_SUBDIR=dags              # optional
+DAG_BUNDLE_GIT_TOKEN=<from a secret>    # never in the image or the repo
+# DAG_BUNDLE_GIT_VERSION=<commit sha>   # pin: stay on this commit until changed
+
+# Cloud Storage (workload identity / ADC; needs storage.objects.list + get)
+DAG_BUNDLE=gcs
+DAG_BUNDLE_GCS_URI=gs://my-bucket/dags/
+```
+
+- **Versions.** The Git version is the commit; the Cloud Storage version is a hash of every object's name
+  and generation. Each Dag and each run records its bundle name and version (`bundle_name`,
+  `bundle_version` in the API).
+- **Run pinning.** A run created from a remote bundle executes the Dag version it was created with — tasks,
+  code, retries, callbacks — even after the bundle moved on. Clearing re-runs that version;
+  `POST /dag-runs/:runId/clear` with `run_on_latest_version: true` moves the run to the current version
+  (refused with 409 when the current version has different tasks). Runs from the local folder always use
+  the latest parse.
+- **Outages.** When a refresh fails, the last good checkout keeps being used (also after a restart, from
+  `DAG_BUNDLE_CACHE_DIR`); `GET /dag-bundles` shows the version in use and the last error.
+- **Following a branch** fetches only its newest commit. Pinning to an older commit fetches the branch's
+  history once.
 
 ---
 

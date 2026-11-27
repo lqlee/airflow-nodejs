@@ -2,7 +2,8 @@
  * Task and run actions — clear, mark success / failed / skipped (scheduler/actions.ts).
  *
  *   POST  /dag-runs/:runId/tasks/:taskId/clear  clear one task (optionally downstream / upstream / failed only)
- *   POST  /dag-runs/:runId/clear                 clear a whole run (re-run), optionally failed only
+ *   POST  /dag-runs/:runId/clear                 clear a whole run (re-run), optionally failed only or on the
+ *                                                 Dag's latest version (run_on_latest_version)
  *   PATCH /dag-runs/:runId/tasks/:taskId         mark task instances success / failed / skipped
  *   PATCH /dag-runs/:runId                       mark a run success / failed
  *
@@ -18,6 +19,7 @@ interface ActionBody {
   include_downstream?: boolean
   include_upstream?: boolean
   only_failed?: boolean
+  run_on_latest_version?: boolean
   dry_run?: boolean
   map_index?: number
   state?: string
@@ -51,6 +53,7 @@ function parseFlags(body: ActionBody, keys: Array<keyof ActionBody>, reply: Fast
 }
 
 function notFound(reply: FastifyReply, runId: string, res: Extract<ActionResult, { ok: false }>) {
+  if (res.reason === 'version_conflict') return reply.status(409).send({ error: res.error })
   return reply.status(404).send({
     error: res.reason === 'run_not_found' ? `Run '${runId}' not found` : `Task '${res.taskId}' not found in run '${runId}'`,
   })
@@ -101,13 +104,17 @@ export async function taskActionsRoutes(app: FastifyInstance): Promise<void> {
   )
 
   // Clear a whole run (re-run it). only_failed: re-run just the failed / upstream_failed instances.
+  // run_on_latest_version: a run pinned to an older Dag version (versioned bundle) re-runs on the current
+  // one — 409 when that version has different tasks.
   app.post<{ Params: { runId: string }; Body: ActionBody }>('/dag-runs/:runId/clear', async (req, reply) => {
     const { runId } = req.params
     if (!ObjectId.isValid(runId)) return reply.status(400).send({ error: 'Invalid run id' })
-    const flags = parseFlags(req.body ?? {}, ['only_failed', 'dry_run'], reply)
+    const flags = parseFlags(req.body ?? {}, ['only_failed', 'run_on_latest_version', 'dry_run'], reply)
     if (!flags) return reply
 
-    const res = await clearTaskInstances(app.mongo, runId, { onlyFailed: flags.only_failed, dryRun: flags.dry_run })
+    const res = await clearTaskInstances(app.mongo, runId, {
+      onlyFailed: flags.only_failed, runOnLatestVersion: flags.run_on_latest_version, dryRun: flags.dry_run,
+    })
     if (!res.ok) return notFound(reply, runId, res)
     if (!flags.dry_run && res.changed.length > 0) kick(app, runId)
     return reply.send({ run_id: runId, dry_run: flags.dry_run, cleared_count: res.changed.length, task_instances: res.changed })

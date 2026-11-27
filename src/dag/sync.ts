@@ -25,7 +25,10 @@ export async function syncDagsFromDb(db: Db): Promise<SyncResult> {
   if (stale.length) {
     for (const doc of await coll.find({ dag_id: { $in: stale } }).toArray()) {
       try {
-        register(hydrateDag(doc.data, doc.fileloc))
+        const dag = hydrateDag(doc.data, doc.fileloc)
+        dag.bundleName = doc.bundle_name ?? null
+        dag.bundleVersion = doc.bundle_version ?? null
+        register(dag)
         synced.set(doc.dag_id, doc.data_hash)
         updated.push(doc.dag_id)
       } catch (err) {

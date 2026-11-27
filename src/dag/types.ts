@@ -876,6 +876,9 @@ export interface DagDefinition {
    */
   deadline?: DeadlineAlert | DeadlineAlert[]
   version?: string         // sha256[:12] of the dag source file — stamped by the loader
+  /** Dag bundle it was parsed from and that bundle's version (null: local, unversioned) — stamped by dag/sync.ts. */
+  bundleName?: string | null
+  bundleVersion?: string | null
   /**
    * Typed parameter definitions — validated at trigger time.
    * Caller supplies values via POST /dags/:id/trigger body.conf.

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { invokeInSandbox, runTriggerInSandbox, stopSandbox } from '../client.js'
 import { hydrateDag, serializeDag } from '../../dag/serialize.js'
+import { hashDagSource } from '../../dag/version.js'
 import { notifyAll } from '../../scheduler/callbacks.js'
 import { isControlPlaneEnv, userCodeEnv } from '../env.js'
 import type { DagDefinition } from '../../dag/types.js'
@@ -73,6 +74,14 @@ describe('sandbox', () => {
   it('falls back to the parsed source when the file no longer defines the function', async () => {
     const ref = { dagId: 'gone', fileloc: join(dir, 'missing.js'), path: ['timetable'], source: '(last, n) => n * 7' }
     expect(await invokeInSandbox(ref, [null, 6])).toBe(42)
+  }, 30_000)
+
+  it('uses the parsed source when the file holds another version of the Dag (a pinned run)', async () => {
+    const ref = { dagId: 'sbx', fileloc: join(dir, 'sbx.js'), path: ['timetable'], source: '(last, n) => n * 7' }
+    expect(await invokeInSandbox({ ...ref, version: 'older0versio' }, [null, 6])).toBe(42)
+    // The file's own version → the file's function
+    const current = hashDagSource(await readFile(join(dir, 'sbx.js'), 'utf8'))
+    expect(await invokeInSandbox({ ...ref, version: current }, [null, 0])).toEqual(new Date(Date.UTC(2030, 0, 1)))
   }, 30_000)
 
   it('reports the function’s error', async () => {

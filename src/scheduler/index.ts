@@ -3,6 +3,7 @@ import { syncDagsFromDb } from '../dag/sync.js'
 import { isProcessorEmbedded, maybeRunDagProcessor, stopDagProcessor } from '../dag/processor.js'
 import { stopSandbox } from '../sandbox/client.js'
 import { getDag, listDags } from '../dag/registry.js'
+import { getDagForRun } from '../dag/pinning.js'
 import { claimReadyTasks, skipUnsatisfiableTasks, applyBranchDecisions, applyShortCircuitDecisions, expandDynamicMapped } from './claim.js'
 import { pollDeferredTasks, executeTask, claimCapacity } from './executor.js'
 import { verifyRunIntegrity } from './integrity.js'
@@ -159,7 +160,8 @@ export async function advanceRun(db: Db, dagRunId: string, webhookOptions?: Deli
   const run = await db.collection('dag_runs').findOne({ _id: new ObjectId(dagRunId) })
   if (!run || run.state === 'cancelled' || run.state === 'success' || run.state === 'failed') return
 
-  const dagDef = getDag(run.dag_id as string)
+  // A run from a versioned bundle executes the Dag version it was created with (dag/pinning.ts)
+  const dagDef = await getDagForRun(db, run as never)
 
   // Mark run as running if still queued — unless the Dag is at its maxActiveRuns limit,
   // in which case the run stays queued and a later tick retries.
@@ -251,7 +253,7 @@ export async function advanceRun(db: Db, dagRunId: string, webhookOptions?: Deli
       dag_run_id: dagRunId,
     })
 
-    const dag = getDag(transitioned.dag_id)
+    const dag = await getDagForRun(db, transitioned as never)
 
     // Emit dataset outlets only on success — exactly-once via CAS guard above
     if (finalState === 'success' && dag) {
@@ -333,7 +335,8 @@ export async function clearTaskInstance(
   mapIndex?: number | null,
 ): Promise<ClearResult> {
   const res = await clearTaskInstances(db, dagRunId, { taskIds: [taskId], mapIndex })
-  if (!res.ok) return { cleared: false, reason: res.reason }
+  // version_conflict needs runOnLatestVersion, which this clear never asks for
+  if (!res.ok) return { cleared: false, reason: res.reason as Exclude<typeof res.reason, 'version_conflict'> }
   if (res.changed.length === 0) return { cleared: false, reason: 'task_not_terminal' }
   return { cleared: true, clearedCount: res.changed.length }
 }

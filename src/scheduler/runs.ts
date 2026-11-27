@@ -18,6 +18,12 @@ import type { TiState } from './states.js'
 export interface DagRun {
   dag_id: string
   dag_version: string | null   // sha256[:12] of the dag source file at run creation time
+  /**
+   * Dag bundle the run was created from and its version (null: the local, unversioned bundle). A run
+   * with a bundle version executes the Dag version it was created with (dag/pinning.ts).
+   */
+  bundle_name?: string | null
+  bundle_version?: string | null
   logical_date: Date | null    // scheduled execution date; null for ad-hoc/manual runs
   /** The period of data the run covers (Airflow data_interval) — null when logical_date is null. See data-interval.ts. */
   data_interval_start?: Date | null
@@ -189,6 +195,8 @@ export async function createRun(db: Db, dag: DagDefinition, opts: CreateRunOptio
   const runResult = await db.collection<DagRun>('dag_runs').insertOne({
     dag_id: dag.id,
     dag_version: dag.version ?? null,
+    bundle_name: dag.bundleName ?? null,
+    bundle_version: dag.bundleVersion ?? null,
     logical_date: opts.logicalDate ?? null,
     data_interval_start: dataInterval?.start ?? null,
     data_interval_end: dataInterval?.end ?? null,

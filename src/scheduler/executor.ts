@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline'
 import type { Db } from 'mongodb'
 import type { TaskInstance } from './runs.js'
 import { getDag } from '../dag/registry.js'
+import { getDagForRun, getDagForTi } from '../dag/pinning.js'
 import { tiFilter, markSuccess, markFailed, scheduleRetry, computeRetryDelay } from './ti-writes.js'
 import { acquire, release, freeWorkerSlots, trackWork } from './pool.js'
 import { echoTaskLine } from '../observability/json-console.js'
@@ -56,7 +57,7 @@ type WorkerDoneMsg = {
 }
 
 export async function executeTask(db: Db, ti: TaskInstance): Promise<void> {
-  const dag = getDag(ti.dag_id)
+  const dag = await getDagForRun(db, ti.dag_run_id) ?? getDag(ti.dag_id)
   if (!dag) { await markFailed(db, ti, `Dag '${ti.dag_id}' not found in registry`); return }
 
   const taskDef = dag.tasks[ti.task_id]
@@ -691,7 +692,7 @@ async function executeBranchTask(
   }`)()
 
   // Re-use the fork machinery from executeTask by temporarily shimming as run: task
-  const dag = getDag(ti.dag_id)
+  const dag = getDagForTi(ti)
   if (!dag) { await markFailed(db, ti, `Dag '${ti.dag_id}' not found`); return }
 
   return executeRunFn(db, ti, wrapperFn)
@@ -954,7 +955,7 @@ export async function pollDeferredTasks(db: Db): Promise<void> {
 
   for (const ti of deferredTasks) {
     // Built-in cross-Dag waits carry no trigger fn — they are checked against run metadata
-    const taskDef = getDag(ti.dag_id)?.tasks[ti.task_id]
+    const taskDef = (await getDagForRun(db, ti.dag_run_id) ?? getDag(ti.dag_id))?.tasks[ti.task_id]
     if (taskDef && (taskDef.triggerDag || taskDef.externalTask)) {
       await pollCrossDagTask(db, ti, taskDef, now)
       continue

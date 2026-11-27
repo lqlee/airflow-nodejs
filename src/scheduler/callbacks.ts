@@ -10,7 +10,7 @@
  * callback: flushTaskCallbacks clears each flag with a compare-and-set first, so exactly one replica fires it.
  */
 import type { Db } from 'mongodb'
-import { getDag } from '../dag/registry.js'
+import { getDagForRun, getDagForTi } from '../dag/pinning.js'
 import type { Notifier, TaskCallbackInfo, TaskDefinition } from '../dag/types.js'
 import { deliverWebhook } from '../webhooks/index.js'
 import type { TaskInstance } from './runs.js'
@@ -87,19 +87,19 @@ function fireTask(task: TaskDefinition | undefined, hook: TaskHook, ti: TaskInst
 
 /** Fire the task's `onRetry` callbacks for the attempt that just failed (`ti` as it was while running). */
 export function fireRetryCallback(ti: TaskInstance, error: string): Promise<void> {
-  return fireTask(getDag(ti.dag_id)?.tasks[ti.task_id], 'retry', { ...ti, error, callback_try: ti.try_number + 1 })
+  return fireTask(getDagForTi(ti)?.tasks[ti.task_id], 'retry', { ...ti, error, callback_try: ti.try_number + 1 })
 }
 
 /** onExecute for instances the scheduler just claimed. Returns the in-flight callbacks. */
 export function fireExecuteCallbacks(claimed: TaskInstance[]): Promise<void>[] {
   return claimed
-    .map(ti => ({ ti, task: getDag(ti.dag_id)?.tasks[ti.task_id] }))
+    .map(ti => ({ ti, task: getDagForTi(ti)?.tasks[ti.task_id] }))
     .filter(({ task }) => task?.onExecute)
     .map(({ ti, task }) => fireTask(task, 'running', ti))
 }
 
 function hasCallback(ti: TaskInstance): boolean {
-  return !!getDag(ti.dag_id)?.tasks[ti.task_id]?.[TASK_HOOK[ti.callback_pending as CallbackKind]]
+  return !!getDagForTi(ti)?.tasks[ti.task_id]?.[TASK_HOOK[ti.callback_pending as CallbackKind]]
 }
 
 /**
@@ -112,6 +112,8 @@ export async function flushTaskCallbacks(db: Db, opts: { runId?: string; limit?:
   const filter = { callback_pending: { $in: [...CALLBACK_KINDS] }, ...(opts.runId ? { dag_run_id: opts.runId } : {}) }
   const pending = await coll.find(filter as never).limit(opts.limit ?? 200).toArray()
   if (pending.length === 0) return []
+  // Callbacks belong to the Dag version each run executes
+  for (const runId of new Set(pending.map(ti => ti.dag_run_id))) await getDagForRun(db, runId)
 
   // Flags with no callback to fire (the common case) are dropped in one write
   const silent = pending.filter(ti => !hasCallback(ti))
@@ -124,7 +126,7 @@ export async function flushTaskCallbacks(db: Db, opts: { runId?: string; limit?:
     const kind = ti.callback_pending as CallbackKind
     const won = await coll.findOneAndUpdate({ _id: ti._id, callback_pending: kind } as never, { $set: { callback_pending: null } })
     if (!won) continue   // another tick or replica fired it
-    fired.push(fireTask(getDag(ti.dag_id)?.tasks[ti.task_id], kind, ti))
+    fired.push(fireTask(getDagForTi(ti)?.tasks[ti.task_id], kind, ti))
   }
   return fired
 }

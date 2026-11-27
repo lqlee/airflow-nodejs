@@ -61,6 +61,8 @@ export async function dagsRoutes(app: FastifyInstance): Promise<void> {
         outlets: d.outlets ?? [],
         tasks: Object.keys(d.tasks),
         is_paused: paused.has(d.id),
+        bundle_name: d.bundleName ?? null,
+        bundle_version: d.bundleVersion ?? null,
         last_run: lastRuns.get(d.id) ?? null,
       }))
     return reply.send(dags)
@@ -87,6 +89,9 @@ export async function dagsRoutes(app: FastifyInstance): Promise<void> {
       ...datasetFields(dag),
       outlets: dag.outlets ?? [],
       is_paused: isPaused,
+      version: dag.version ?? null,
+      bundle_name: dag.bundleName ?? null,
+      bundle_version: dag.bundleVersion ?? null,
       groups: dag.groups
         ? Object.entries(dag.groups).map(([groupId, g]) => ({
             group_id: groupId,

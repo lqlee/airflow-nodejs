@@ -18,6 +18,20 @@ export interface DagVersionDoc {
   source: string       // full source text of the dag file
   first_seen: Date     // when this (dag_id, version) was first recorded
   task_ids: string[]   // snapshot of task ids at time of first load
+  /** Serialized Dag of this version — what runs pinned to it execute (pinning.ts). Absent on old rows. */
+  data?: string
+  fileloc?: string | null
+  /** Bundle version this Dag version was last parsed from. */
+  bundle_name?: string | null
+  bundle_version?: string | null
+}
+
+/** Fields refreshed on every parse of a version (the version's first sighting stays as it was). */
+export interface DagVersionExtra {
+  data: string
+  fileloc: string | null
+  bundle_name: string | null
+  bundle_version: string | null
 }
 
 export interface DagVersionSummary {
@@ -25,6 +39,8 @@ export interface DagVersionSummary {
   version: string
   first_seen: Date
   task_ids: string[]
+  bundle_name: string | null
+  bundle_version: string | null
   run_count: number   // derived: dag_runs with matching dag_id + dag_version
 }
 
@@ -41,6 +57,7 @@ export async function recordDagVersion(
   version: string,
   source: string,
   taskIds: string[],
+  extra?: DagVersionExtra,
 ): Promise<void> {
   try {
     await db.collection<DagVersionDoc>('dag_versions').updateOne(
@@ -53,6 +70,7 @@ export async function recordDagVersion(
           first_seen: new Date(),
           task_ids: taskIds,
         },
+        ...(extra ? { $set: extra } : {}),
       },
       { upsert: true },
     )
@@ -74,6 +92,8 @@ export async function listDagVersions(db: Db, dagId: string): Promise<DagVersion
     version: d.version,
     first_seen: d.first_seen,
     task_ids: d.task_ids,
+    bundle_name: d.bundle_name ?? null,
+    bundle_version: d.bundle_version ?? null,
     run_count: await db.collection('dag_runs').countDocuments({ dag_id: dagId, dag_version: d.version }),
   })))
 }

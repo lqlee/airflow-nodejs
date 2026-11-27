@@ -13,6 +13,7 @@
 import { ObjectId, type Db } from 'mongodb'
 import type { TaskInstance } from './runs.js'
 import { getDag } from '../dag/registry.js'
+import { getDagForRun, forgetRun } from '../dag/pinning.js'
 import { recordEvent } from '../events/index.js'
 import { pruneDeadlines, requeueDeadlines } from '../deadlines/index.js'
 import { TI_CLEARABLE, TI_FINISHED, type TiSettableState } from './states.js'
@@ -33,11 +34,17 @@ export interface SelectOptions {
 export interface ClearOptions extends SelectOptions {
   /** Only clear failed / upstream_failed instances. */
   onlyFailed?: boolean
+  /**
+   * Re-run on the Dag's current version instead of the version the run is pinned to (versioned bundles,
+   * dag/pinning.ts). Refused when the current version has different tasks — trigger a new run instead.
+   */
+  runOnLatestVersion?: boolean
 }
 
 export type ActionResult =
   | { ok: true; changed: TiRef[] }
   | { ok: false; reason: 'run_not_found' | 'task_not_found'; taskId?: string }
+  | { ok: false; reason: 'version_conflict'; error: string }
 
 type Ti = TaskInstance & { _id: ObjectId }
 
@@ -91,8 +98,29 @@ async function reopenRun(db: Db, runId: string, state: 'queued' | 'running'): Pr
   // Re-queued: queued_at deadlines count from now (Airflow recalculates them the same way)
   if (state === 'queued') {
     const run = await db.collection('dag_runs').findOne({ _id: new ObjectId(runId) }, { projection: { dag_id: 1 } })
-    if (run) await requeueDeadlines(db, getDag(run.dag_id as string), runId, now)
+    if (run) await requeueDeadlines(db, await getDagForRun(db, runId) ?? getDag(run.dag_id as string), runId, now)
   }
+}
+
+/**
+ * Whether a run can move to its Dag's current version: the version must have the run's tasks. Returns
+ * the run fields to set, or null when the run already is on the current version.
+ */
+async function checkLatestVersion(db: Db, runId: string, run: Record<string, unknown>):
+  Promise<{ ok: true; update: Record<string, unknown> | null } | Extract<ActionResult, { reason: 'version_conflict' }>> {
+  const latest = getDag(run.dag_id as string)
+  if (!latest) return { ok: false, reason: 'version_conflict', error: `Dag '${String(run.dag_id)}' is not loaded` }
+  if (latest.version === run.dag_version && (latest.bundleVersion ?? null) === (run.bundle_version ?? null)) return { ok: true, update: null }
+  const rows = await db.collection('task_instances').find({ dag_run_id: runId }, { projection: { task_id: 1 } }).toArray()
+  const runTasks = new Set(rows.map(r => r.task_id as string))
+  const latestTasks = new Set(Object.keys(latest.tasks))
+  const added = [...latestTasks].filter(t => !runTasks.has(t))
+  const removed = [...runTasks].filter(t => !latestTasks.has(t))
+  if (added.length || removed.length) {
+    return { ok: false, reason: 'version_conflict', error: `the current version of '${String(run.dag_id)}' has different tasks` +
+      `${added.length ? ` (added: ${added.join(', ')})` : ''}${removed.length ? ` (removed: ${removed.join(', ')})` : ''} — trigger a new run instead` }
+  }
+  return { ok: true, update: { dag_version: latest.version ?? null, bundle_name: latest.bundleName ?? null, bundle_version: latest.bundleVersion ?? null } }
 }
 
 /**
@@ -105,9 +133,17 @@ export async function clearTaskInstances(db: Db, runId: string, opts: ClearOptio
 
   const states: readonly string[] = opts.onlyFailed ? ['failed', 'upstream_failed'] : TI_CLEARABLE
   const targets = sel.selected.filter(t => states.includes(t.state))
+  if (opts.runOnLatestVersion) {
+    const check = await checkLatestVersion(db, runId, sel.run)
+    if (!check.ok) return check
+    if (!opts.dryRun && targets.length > 0 && check.update) {
+      await db.collection('dag_runs').updateOne({ _id: new ObjectId(runId) }, { $set: check.update })
+      forgetRun(runId)
+    }
+  }
   if (opts.dryRun || targets.length === 0) return { ok: true, changed: targets.map(ref) }
 
-  const dag = getDag(sel.run.dag_id as string)
+  const dag = await getDagForRun(db, runId) ?? getDag(sel.run.dag_id as string)
   const changed: TiRef[] = []
   for (const t of targets) {
     const tryNumber = (t.try_number ?? 0) + (t.started_at ? 1 : 0)   // a try ran → the next one is new

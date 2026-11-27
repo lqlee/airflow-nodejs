@@ -46,6 +46,7 @@ async function loadDag(ref: UserCodeRef): Promise<DagDefinition | null> {
   try {
     const source = await readFile(ref.fileloc, 'utf8')
     const hash = hashDagSource(source)
+    if (ref.version && ref.version !== hash) return null   // another version of the file: use the parsed source
     const cached = modules.get(ref.fileloc)
     if (cached?.hash === hash) return cached.dag
     if (!providersLoaded || cached) { await loadProviders(getDagsDir()); providersLoaded = true }

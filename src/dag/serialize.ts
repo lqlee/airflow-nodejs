@@ -23,6 +23,12 @@ export const USER_CODE = Symbol.for('airflow-nodejs.user-code')
 export interface UserCodeRef {
   dagId: string
   fileloc: string | null
+  /**
+   * Version (source hash) of the Dag the function belongs to. When the file on disk has another
+   * version — a run pinned to an older version (../pinning.ts), or a file changed since the parse —
+   * the source captured at parse time is used instead of re-importing the file.
+   */
+  version?: string | null
   /** Property path from the Dag object, e.g. ['tasks', 'load', 'onFailure', 0] or ['onSuccess', 'notify']. */
   path: Array<string | number>
   /** Normalized source — used when the file no longer defines the function at `path`. */
@@ -121,8 +127,9 @@ function decode(value: unknown, base: Omit<UserCodeRef, 'path' | 'source'>, path
 
 /** Rebuild a Dag from its serialized JSON; functions become sandbox stubs. */
 export function hydrateDag(data: string, fileloc: string | null = null): DagDefinition {
-  const parsed = JSON.parse(data) as { id: string }
-  const dag = decode(parsed, { dagId: parsed.id, fileloc }, []) as DagDefinition
+  const parsed = JSON.parse(data) as { id: string; version?: unknown }
+  const version = typeof parsed.version === 'string' ? parsed.version : null
+  const dag = decode(parsed, { dagId: parsed.id, fileloc, version }, []) as DagDefinition
   Object.defineProperty(dag, SERIALIZED, { value: true })
   return dag
 }

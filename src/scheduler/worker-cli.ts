@@ -14,7 +14,8 @@
  *
  * Holds no database credentials: run context, XCom, connections, variables and dataset events go
  * through the execution API. The task function comes from the Dag file in the image (so closures over
- * the file's imports work); if the image does not have it, from the run-function source the API sends.
+ * the file's imports work); if the image does not have it, or has another version of it, from the
+ * run-function source the API sends (./worker-source.ts).
  * Output goes to the pod log, which the executor streams into the task log.
  *
  * Exit codes:
@@ -22,13 +23,12 @@
  *   1 — task failed (error logged to stderr)
  *   2 — configuration error (missing env var, task not found, etc.)
  */
-import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
-import { getDagsDir, parseDagFile } from '../dag/loader.js'
+import { getDagsDir } from '../dag/loader.js'
 import { httpExecutionClient } from '../execution/client.js'
 import { buildApiTaskContext } from '../execution/task-context.js'
 import { withOperatorRuntime } from '../providers/builtin/runtime.js'
 import { installStreamMasking, redact } from '../secrets/masker.js'
+import { resolveRunFn, type TaskSource } from './worker-source.js'
 
 // Secrets the task reads are masked in everything the pod prints (its stdout is the task log)
 installStreamMasking()
@@ -50,28 +50,11 @@ if (!apiUrl || !apiToken) {
   process.exit(2)
 }
 
-type RunFn = (ctx: unknown) => Promise<unknown>
-
-/** The task's run function: from the Dag file in the image when it is there, else from the source. */
-async function resolveRunFn(source: { file: string | null; run: string }): Promise<RunFn> {
-  const filePath = source.file ? resolve(getDagsDir(), source.file) : null
-  if (filePath && existsSync(filePath)) {
-    try {
-      const { dag } = await parseDagFile(filePath)
-      const run = dag.id === dagId ? dag.tasks[taskId]?.run : undefined
-      if (run) return run as RunFn
-    } catch (err) {
-      console.warn(`[worker-cli] cannot import ${source.file}: ${(err as Error).message} — using the parsed source`)
-    }
-  }
-  return new Function(`return (${source.run})`)() as RunFn   // eslint-disable-line no-new-func
-}
-
 const api = httpExecutionClient(apiUrl, apiToken)
 let exitCode = 0
 try {
-  const source = await api.call('task.source') as { file: string | null; run: string }
-  const run = await resolveRunFn(source)
+  const source = await api.call('task.source') as TaskSource
+  const run = await resolveRunFn(source, { dagId, taskId, dagsDir: getDagsDir() })
   const { ctx, recordDatasets } = await buildApiTaskContext(api, { dagId, runId, taskId, mapIndex })
   await run(withOperatorRuntime({
     ...ctx,

@@ -17,6 +17,7 @@ import { connectionsRoutes } from './routes/connections.js'
 import { variablesRoutes } from './routes/variables.js'
 import { importErrorsRoutes } from './routes/import-errors.js'
 import { eventLogsRoutes } from './routes/event-logs.js'
+import { dagBundlesRoutes } from './routes/dag-bundles.js'
 import { backfillsRoutes } from './routes/backfills.js'
 import { poolsRoutes } from './routes/pools.js'
 import { hitlRoutes } from './routes/hitl.js'
@@ -145,6 +146,7 @@ export function buildServer(db: Db, opts: ServerOptions = {}): FastifyInstance {
     app.register(variablesRoutes)
     app.register(importErrorsRoutes)
     app.register(eventLogsRoutes)
+    app.register(dagBundlesRoutes)
     app.register(backfillsRoutes)
     app.register(poolsRoutes)
     app.register(hitlRoutes)
